@@ -1,0 +1,98 @@
+name: Keep newest Jurassic Eden APK
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: jurassic-eden-android-retention
+  cancel-in-progress: false
+
+jobs:
+  cleanup:
+    if: github.repository == 'Atomix247/Jurassic-Eden'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify the newest release and remove older Android releases and tags
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import json, os, re
+          from urllib.request import build_opener, HTTPRedirectHandler, Request
+
+          repo = "Atomix247/Jurassic-Eden"
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self, *args):
+                  return None
+
+          client = build_opener(NoRedirect)
+          def api(path="", method="GET"):
+              req = Request(f"https://api.github.com/repos/{repo}{path}", method=method,
+                            headers={"Authorization": "Bearer " + os.environ["GH_TOKEN"],
+                                     "Accept": "application/vnd.github+json"})
+              with client.open(req, timeout=30) as response:
+                  if method == "GET":
+                      return json.load(response)
+                  if response.status != 204:
+                      raise RuntimeError(f"Unexpected response for {path}")
+
+          def verify_repo():
+              project = api()
+              if (project["full_name"] != repo or project["id"] != 1505289035 or
+                  project["owner"]["id"] != 53440282 or not project["private"]):
+                  raise RuntimeError("Unexpected repository or visibility")
+
+          def version(item):
+              return tuple(map(int, item["tag_name"][1:].split(".")))
+
+          def ready(item):
+              name = "Jurassic-Eden-" + item["tag_name"][1:] + "-Android-arm64.apk"
+              return (not item["draft"] and item["published_at"] and
+                      any(a["name"] == name and a["state"] == "uploaded" and a["size"] > 0
+                          and re.fullmatch(r"sha256:[0-9a-f]{64}", a.get("digest") or "")
+                          for a in item["assets"]))
+
+          verify_repo()
+          releases = []
+          page = 1
+          while True:
+              batch = api(f"/releases?per_page=100&page={page}")
+              releases.extend(r for r in batch if not r["draft"] and
+                              re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", r["tag_name"]))
+              if len(batch) < 100:
+                  break
+              page += 1
+
+          if not releases:
+              raise SystemExit(0)
+          keep = max(releases, key=version)
+          tag = keep["tag_name"]
+          if not ready(keep):
+              raise RuntimeError(f"{tag} has no verified APK, keeping previous releases")
+          api(f"/git/ref/tags/{tag}")
+          print(f"Keeping {tag}", flush=True)
+
+          for old in sorted(releases, key=version):
+              if version(old) >= version(keep) or not ready(old):
+                  continue
+              old_tag = old["tag_name"]
+              ref = f"/git/ref/tags/{old_tag}"
+              before = api(ref)["object"]["sha"]
+              old_path = f"/releases/{old['id']}"
+              current = api(old_path)
+              latest = api(f"/releases/tags/{tag}")
+              if (latest["id"] != keep["id"] or not ready(latest) or
+                  current["tag_name"] != old_tag or not ready(current)):
+                  raise RuntimeError("Release changed during cleanup")
+              verify_repo()
+              api(old_path, "DELETE")
+              if api(ref)["object"]["sha"] != before:
+                  raise RuntimeError(f"Tag moved, keeping {old_tag}")
+              verify_repo()
+              api(f"/git/refs/tags/{old_tag}", "DELETE")
+              print(f"Removed {old_tag}", flush=True)
