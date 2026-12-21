@@ -44,7 +44,7 @@ jobs:
           def verify_repo():
               project = api()
               if (project["full_name"] != repo or project["id"] != 1505289035 or
-                  project["owner"]["id"] != 53440282 or not project["private"]):
+                  project["owner"]["id"] != 53440282 or project["private"]):
                   raise RuntimeError("Unexpected repository or visibility")
 
           def version(item):
